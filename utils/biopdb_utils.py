@@ -142,3 +142,20 @@ def align_pdbs(ref_model, sample_model, residues:list=[], ref_residues:list=[],
         return rmsd, sample_model
     else:
         return rmsd
+    
+def get_design_pos(input_pdb, fix_pos, chain_id='A'):
+    model = pdb_parser.get_structure('input', input_pdb)[0]
+
+    pdb_indices = []
+
+    for chain in model:
+            if chain.id == chain_id:
+                for residue in chain:
+                    if residue.id[0] == " ":
+                        pdb_indices.append(residue.id[1]) 
+
+    fix_pos_list = [int(x) for x in fix_pos.split(',')]
+
+    design_pos_list = [x for x in pdb_indices if x not in fix_pos_list]
+
+    return design_pos_list

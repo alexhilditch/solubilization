@@ -16,9 +16,9 @@ import warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
 
 #imports for protein design
-from utils.common import make_directory, initialise_checkpoint_file, initialise_csv_file, write_to_csv, update_checkpoint_file
-from utils.biopdb_utils import align_pdbs
-from utils.colabdesign_utils import full_dgram_loss, get_best_seq, rank_and_write_pdb, relax_me
+from utils.common import make_directory, initialise_checkpoint_file, initialise_csv_file, write_to_csv, update_checkpoint_file, load_input_sequences
+from utils.biopdb_utils import align_pdbs, get_design_pos
+from utils.colabdesign_utils import full_dgram_loss, get_best_seq, rank_and_write_pdb, relax_me, pdb_pos_to_af_idx
 from utils.pyrosetta_utils import get_surface_apolar_fraction
 
 import pyrosetta
@@ -41,6 +41,7 @@ parser.add_argument("--working_dir", type=str, help="the directory to work in")
 parser.add_argument("--input_pdb", type=str, help='path to the input pdb file')
 parser.add_argument("--fix_pos", type=str, default='', help='the fixed positions to be parsed in')
 parser.add_argument("--sidechain_loss_pos", type=str, default='', help='the positions to apply sidechain loss on')
+parser.add_argument("--rmsd_pos", type=str, default='', help='specific positions to calculate RMSD on')
 parser.add_argument('--params', type=str, help="Path to ColabDesign AF params")
 parser.add_argument('--chain_id', type=str, default='A', help='the chain ID to be designed')
 parser.add_argument('--num_backbones', type=int, default=2, help='the number of backbones to hallucinate')
@@ -48,6 +49,8 @@ parser.add_argument("--mpnn_temp", type=float, default=0.1, help='temperature fo
 parser.add_argument("--nseq", type=int, default=5, help='number of sequences to predict using ProteinMPNN')
 parser.add_argument("--mpnn_model", choices=MPNN_MODELS, default='v_48_030', help='model weights to use for ProteinMPNN')
 parser.add_argument('--backbone_noise', type=float, default=0.01, help='The variance of random noise to add to the input atomic coordinates (default=0.0)')
+parser.add_argument('--input_sequences', type=str, default='', help='a list of sequences to input as starting point for backpropagation')
+parser.add_argument('--use_pmt', type=bool, default=False)
 
 args = parser.parse_args(sys.argv[1:])
 
@@ -94,24 +97,33 @@ def main(args):
     else:
         print(f'Fixing positions: no fixed positions - full re-design')
 
+    design_pos_list = get_design_pos(input_pdb=args.input_pdb,
+                                     fix_pos=args.fix_pos,
+                                     chain_id=args.chain_id)
+
     #compile the model - now we decide if we use the sidechain loss or not
 
     if len(args.sidechain_loss_pos) == 0:
         use_sidechain_loss = False
+        print(f'Not using sidechain loss')
         
     else:
         use_sidechain_loss = True
         print(f'Applying sidechain loss to positions: {args.sidechain_loss_pos}')
 
-    if use_sidechain_loss:
-        af_model = mk_af_model(protocol='fixbb',
-                    use_templates=True,
-                    data_dir=args.params,
-                    loss_callback=full_dgram_loss)
+    if len(args.rmsd_pos) == 0:
+        use_rmsd_pos = False
     else:
-        af_model = mk_af_model(protocol='fixbb',
-                    use_templates=True,
-                    data_dir=args.params)
+        use_rmsd_pos = True
+
+    af_model = mk_af_model(protocol='fixbb',
+                use_templates=True,
+                data_dir=args.params,
+                loss_callback=full_dgram_loss)
+        
+    #read the input sequence file if there:
+    if args.input_sequences:
+        input_sequences = load_input_sequences(args.input_sequences)
 
     #begin backpropogation
     for i in range(args.num_backbones):
@@ -131,31 +143,49 @@ def main(args):
                                 pos = args.sidechain_loss_pos)
             
             #set the loss weights
-            af_model.opt["weights"]["dgram_cce"] = 0.0
+            af_model.opt["weights"]["dgram_cce"] = 0.5
             af_model.opt["weights"]["full_dgram_loss"] = 0.5
-            af_model.opt["weights"]["fape"] = 1.0
+            af_model.opt["weights"]["plddt"] = 1.0
 
         else:
             #prep the inputs
             af_model.prep_inputs(pdb_filename=args.input_pdb,
                                 chain=args.chain_id,
                                 fix_pos=args.fix_pos)
-            
-            #setting the loss weights        
-            af_model.opt["weights"]["fape"] = 1.0
-            af_model.opt["weights"]["plddt"] = 0.1
-            af_model.opt["weights"]["dgram_cce"] = 0.0
+               
+            af_model.opt["weights"]["dgram_cce"] = 0.5
+            af_model.opt["weights"]["full_dgram_loss"] = 1.0
 
         # make a copy for the full template loss
         af_model._inputs['batch_2'] = copy.deepcopy(af_model._inputs['batch'])
 
+        if args.use_pmt == True:
+            print(f'Using partial templates')
+            # Mask design positions from template
+            design_idx = pdb_pos_to_af_idx(af_model, design_pos_list, args.chain_id)
+            for j in design_idx:
+                af_model._inputs['batch']['all_atom_mask'][j,:] = np.zeros_like(af_model._inputs['batch']['all_atom_mask'][j,:])
+
         #initialise the starting sequence - gumbel initialises with a random sequence
-        af_model.set_seq(mode='gumbel',
-                        rm_aa="C")
 
-        af_model.design_3stage(100,100,10)
+        if not args.input_sequences:
 
-        af_model.design_semigreedy(20, tries=20, models=[0,1], num_models=2)
+            af_model.set_seq(mode='gumbel',
+                            rm_aa="C")
+            
+            print(f'\nInitialising with random sequence\n')
+            
+        else:
+            starting_seq = input_sequences[i%len(input_sequences)]
+
+            af_model.set_seq(starting_seq,
+                            rm_aa="C")
+            
+            print(f'Initialising with sequence {starting_seq}')
+
+        af_model.design_3stage(300,200,10)
+
+        af_model.design_semigreedy(50, tries=50, models=[0,1], num_models=2)
         
         #collecting the scores of the best design
         best_d = af_model._tmp['best']['aux']
@@ -218,8 +248,13 @@ def main(args):
 
             else:
                 af_model.prep_inputs(pdb_filename=args.input_pdb,
-                                    chain=args.chain_id)        
+                                    chain=args.chain_id)
 
+            if args.use_pmt == True:
+                design_idx = pdb_pos_to_af_idx(af_model, design_pos_list, args.chain_id)
+                for j in design_idx:
+                    af_model._inputs['batch']['all_atom_mask'][j,:] = np.zeros_like(af_model._inputs['batch']['all_atom_mask'][j,:])
+        
             af_model.set_seq(sequence)
             af_model.predict(num_recycles=3)
 
@@ -233,22 +268,6 @@ def main(args):
                 pdb_out = f'{af2_bb_repredictions_dir}/{seq_name}_relaxed.pdb'
                 relax_me(pdb, pdb_out)
                 os.remove(pdb) # delete unrelaxed pdb file
-            
-            #collecting the plddt of the repredicted structure
-            repredicted_plddt= af_model.aux["log"]["plddt"]
-
-            #appending the repredicted plddt to the csv file
-            with open(log_csv, 'r') as csvinput:
-                with open(log_csv.replace('.csv', '_repredicted.csv'), 'w') as csvoutput:
-                    reader = csv.reader(csvinput)
-                    writer = csv.writer(csvoutput)
-                    for n, row in enumerate(reader):
-                        if n == 0:
-                            row.append('repredicted_plddt')
-                            writer.writerow(row)
-                        if seq_name in row:
-                            row.append(repredicted_plddt)
-                            writer.writerow(row)
 
     print(f'\n=====================Completed AF2 re-prediction for {num_sequences_to_predict} sequences=====================\n')
 
@@ -311,7 +330,7 @@ def main(args):
     files=glob.glob(f'{mpnn_dir}/*.fasta')
 
     # set up the csv file to save the final scores from af2seq
-    columns = ['ID', 'sequence', 'path', 'plddt', 'top_model_plddt', 'pae', 'ptm', 'ca_rmsd', 'surf_apolar_frac']
+    columns = ['ID', 'sequence', 'path', 'plddt', 'top_model_plddt', 'pae', 'ptm', 'ca_rmsd', 'sidechain_loss_pos_ca_rmsd', 'rmsd_pos', 'surf_apolar_frac']
     
     #setting up a csv file for the scores
     log_csv = os.path.join(args.working_dir, '02_final_prediction_scores.csv')
@@ -322,12 +341,17 @@ def main(args):
     initialise_checkpoint_file(checkpoint_file)
 
     #initialise the model
-    af_model = mk_af_model(protocol='fixbb',
-                        use_templates=False,
-                        initial_guess=False,
-                        use_initial_atom_pos=False,
-                        data_dir=args.params
-                        )
+    #af_model = mk_af_model(protocol='fixbb',
+    #                    use_templates=False,
+    #                    initial_guess=False,
+    #                    use_initial_atom_pos=False,
+    #                    data_dir=args.params
+    #                    )
+    
+    af_model = mk_af_model(protocol='hallucination',
+                                use_templates=False,
+                                data_dir=args.params
+                                )
 
     #beginning to iterate through the fasta files output by proteinmpnn
     for file in files:
@@ -340,14 +364,19 @@ def main(args):
 
                 print(f'Predicting: {seq_name}')
                 print(f'Sequence: {sequence}\n')
+
+                af_model.prep_inputs(length=len(sequence))
                 
-                af_model.prep_inputs(pdb_filename=args.input_pdb,
-                                    chain=args.chain_id
-                                    )
+                #af_model.prep_inputs(pdb_filename=args.input_pdb,
+                #                    chain=args.chain_id
+                #                    )
+
+                #af_model.set_seq(sequence)
                 
-                af_model.set_seq(sequence)
-                
-                af_model.predict(num_recycles=3)
+                af_model.predict(seq=sequence, 
+                                num_recycles=3,
+                                models=[0, 1, 2, 3, 4],
+                                num_models=5)
 
                 #saving the final output from proteinmpnn
                 pdbs, rank = rank_and_write_pdb(af_model,
@@ -367,6 +396,16 @@ def main(args):
                 #doing a final rmsd measurement of the predicted structure to the reference either with the complete structure, or ref atoms
                 full_structure_ca_rmsd = align_pdbs(ref_model=args.input_pdb, sample_model=pdbs[0], mode='ca')
 
+                if use_sidechain_loss:
+                    sidechain_loss_pos_list = [f'{args.chain_id}{x}' for x in args.sidechain_loss_pos.split(',')]
+                    sidechain_loss_pos_ca_rmsd = align_pdbs(ref_model=args.input_pdb, sample_model=pdbs[0], residues=sidechain_loss_pos_list, ref_residues=sidechain_loss_pos_list, mode='ca')
+                else: sidechain_loss_pos_ca_rmsd = 'NaN'
+
+                if use_rmsd_pos:
+                    rmsd_pos_list = [f'{args.chain_id}{x}' for x in args.rmsd_pos.split(',')]
+                    rmsd_pos_rmsd = align_pdbs(ref_model=args.input_pdb, sample_model=pdbs[0], residues=rmsd_pos_list, ref_residues=rmsd_pos_list, mode='ca')
+                else: rmsd_pos_rmsd = 'NaN'
+
                 #calculating fraction apolar residues using pyrosetta
                 pose = pyrosetta.pose_from_pdb(pdbs[0])
 
@@ -381,6 +420,8 @@ def main(args):
                             'pae': round(pae, 4),
                             'ptm': round(ptm, 4),
                             'ca_rmsd': full_structure_ca_rmsd,
+                            'sidechain_loss_pos_ca_rmsd' : sidechain_loss_pos_ca_rmsd,
+                            'rmsd_pos' : rmsd_pos_rmsd,
                             'surf_apolar_frac': frac_apolar
                             }
                 

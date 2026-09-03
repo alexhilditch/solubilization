@@ -10,6 +10,9 @@ import os
 import csv
 import glob
 import shutil
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
 from csv import DictWriter
 
 def make_directory(directory:str):
@@ -89,3 +92,57 @@ def update_checkpoint_file(file, id):
     f = open(file, 'a', newline='', encoding='utf-8')
     f.write(id+'\n')
     f.close()
+
+def load_input_sequences(file):
+    with open(file, 'r') as f:
+        input_sequences = [line.strip() for line in f]
+    return input_sequences
+
+def plot_scores(df, scores, linewidth=1, fontsize=9, hue=None):
+
+    num_scores = len(scores)
+    
+    fig, ax = plt.subplots(1, num_scores, figsize=(4*num_scores,4), dpi=300)
+
+    for i in range(num_scores):
+        sns.violinplot(data=df, y=scores[i], ax=ax[i], linewidth=linewidth, hue=hue)
+        ax[i].set_title(scores[i], fontsize=fontsize)
+        if scores[i] in ['plddt', 'ptm']:
+            ax[i].set_ylim(0, 1)
+
+        legend = ax[i].get_legend()
+        if legend is not None:
+            if i == 0:
+                handles, labels = legend.legend_handles, [t.get_text() for t in legend.get_texts()]
+            legend.remove()
+
+    sns.despine()
+
+    plt.tight_layout(w_pad=2)
+
+    if hue is not None:
+        fig.legend(handles, labels, title=hue, loc='center left', bbox_to_anchor=(1, 0.5))
+
+    plt.show()
+
+def filter_designs(df, scores, save_designs=True, above=['plddt', 'ptm'], below=['pae', 'ca_rmsd', 'surf_apolar_frac', 'sidechain_loss_pos_ca_rmsd',], output_directory = './output/05_filtered_designs'):
+    for key, value in scores.items():
+        if key in above:
+            df = df[(df[key] > value)]
+        elif key in below:
+            df = df[(df[key] < value)]
+        remaining_designs = len(df)
+        print(f'Filtered on {key}: {remaining_designs} designs passing')
+    
+    df.reset_index(inplace=True, drop=True)
+
+    if save_designs == True:
+        print(f'Saving filtered designs')
+        make_directory(output_directory)
+        for i in range(len(df)):
+            current_model_path = df.at[i, 'path']
+            new_model_path = os.path.join(output_directory, os.path.basename(current_model_path))
+            shutil.copyfile(current_model_path, new_model_path)
+        df.to_csv(os.path.join(output_directory, 'scores.csv'))
+
+    return df

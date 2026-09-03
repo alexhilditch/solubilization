@@ -5,6 +5,7 @@ import jax.numpy as jnp
 from colabdesign.af.alphafold.common import protein
 from colabdesign.shared.protein import renum_pdb_str
 from colabdesign.af.alphafold.common import residue_constants
+from colabdesign.shared.prep import prep_pos
 
 from alphafold.relax import relax
 from alphafold.common import protein as p_cf
@@ -161,6 +162,23 @@ def full_dgram_loss(inputs, outputs, copies=1, aatype=None, return_mtx=False):
     dgram_cce =  _get_pw_loss(true, pred, loss_fn, weights=weights, copies=1, return_mtx=return_mtx)
     
     return {"full_dgram_loss": dgram_cce}
+
+def pdb_pos_to_af_idx(af_model, positions, chain_id):
+    '''
+    Convert a list of PDB-numbered (author numbering) residue positions into the
+    0-indexed positions used by af_model's internal per-residue arrays
+    (e.g. af_model._inputs['batch']['all_atom_mask']).
+
+    Looks positions up by their actual residue/chain identity (af_model._pdb["idx"]),
+    the same mechanism ColabDesign uses internally for fix_pos/pos, so this stays
+    correct even when the PDB numbering has gaps (e.g. missing/unresolved residues)
+    - unlike assuming array_index = pdb_number - 1.
+    '''
+    if len(positions) == 0:
+        return np.array([], dtype=int)
+
+    pos_str = ",".join(f'{chain_id}{p}' for p in positions)
+    return prep_pos(pos_str, **af_model._pdb["idx"])["pos"]
 
 def get_best_seq(aux):
     x = aux["seq"]["hard"].argmax(-1)
