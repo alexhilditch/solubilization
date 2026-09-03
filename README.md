@@ -68,6 +68,9 @@ Input arguments:
 --mpnn_temp          - the sampling temperature for MPNN: T=0.0 means taking argmax, T>>1.0 means sampling randomly
 --mpnn_model         - the model weights to use for MPNN, the soluble model is selected by default
 --backbone_noise     - the level of backbone noise for mpnn
+--rmsd_pos           - positions to calculate a specific rmsd for
+--use_pmt            - whether to mask positions from the input structure for backpropagation (partial templates)
+--input_sequences    - sequences to pipe in as starting points during backpropagation
 ```
 
 ## Inputs
@@ -85,10 +88,12 @@ pAE                 - predicted alignment error of AF2 complex prediction, norma
 pTM                 - pTM confidence score of AF2 complex prediction, normalised to 0-1
 Ca_RMSD             - The Ca root mean square devation between the final AF2 model and the input PDB
 Surf_apolar_frac    - The surface hydrophobicity fraction for the designed protein
+sidechain_pos_rmsd  - The RMSD of the positions used for the sidechain loss
+rmsd_pos            - The RMSD of the specified positions used for RMSD
 ```
 
 There is no filtering implimented in the pipeline, and this is up to the user to decide. However, a good place to start would
-be to select for models with a high pLDDT (>80) and a low RMSD to the input (ideally, <2 or 3).
+be to select for models with a high pLDDT (>80) and a low RMSD to the input (ideally, <2 or 3). There are analysis notebooks provided to help guide and compare runs.
 
 ## Acknowledgements
 
