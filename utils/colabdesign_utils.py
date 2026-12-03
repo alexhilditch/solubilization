@@ -6,12 +6,15 @@ from colabdesign.af.alphafold.common import protein
 from colabdesign.shared.protein import renum_pdb_str
 from colabdesign.af.alphafold.common import residue_constants
 from colabdesign.shared.prep import prep_pos
+from colabdesign.af.prep import prep_pdb
 
 from alphafold.relax import relax
 from alphafold.common import protein as p_cf
 
 from colabdesign.af.loss import *
 from colabdesign.af.loss import _get_pw_loss
+
+from utils.common import write_atomic
 
 MODRES = {'MSE':'MET','MLY':'LYS','FME':'MET','HYP':'PRO',
           'TPO':'THR','CSO':'CYS','SEP':'SER','M3L':'LYS',
@@ -75,69 +78,39 @@ def pdb_to_string(pdb_file, chains=None, models=[1]):
         lines.append(line)
   return "\n".join(lines)
 
-def rank_array(input_array):
-    # numpy.argsort returns the indices that would sort an array.
-    # We convert it to a python list before returning
-    return list(np.argsort(input_array))
+def _to_pdb_str(p, lengths, renum_pdb=True):
+    '''convert a dict of protein features (aatype, residue_index, atom_positions, atom_mask, b_factors) to a pdb string'''
+    p_str = protein.to_pdb(protein.Protein(**p))
+    p_str = "\n".join(p_str.splitlines()[1:-2])
+    if renum_pdb: p_str = renum_pdb_str(p_str, lengths)
+    return p_str + "\nEND\n"
 
-def rank_and_write_pdb(af_model, name, write_all=False, renum_pdb = True, predict=False):
-    
-    def to_pdb_str(x):
-      '''Convert pdb file to string'''
-      p_str = protein.to_pdb(protein.Protein(**x))
-      p_str = "\n".join(p_str.splitlines()[1:-2])
-      if renum_pdb: p_str = renum_pdb_str(p_str, af_model._lengths)
-      return p_str
+def _model_features(aux, n):
+    '''features of model n from a stacked aux["all"] dictionary'''
+    p = {k: aux[k] for k in ["aatype", "residue_index", "atom_positions", "atom_mask"]}
+    p["b_factors"] = 100 * p["atom_mask"] * aux["plddt"][..., None]
+    return jax.tree_util.tree_map(lambda x: np.asarray(x[n]), p)
 
-    if predict==True:
-      # sorting the models based on plddt
-      # reverse since np.argsort sorts low to high, but we need high to low sorting
-      ranking = rank_array(np.mean(af_model.aux['all']['plddt'],-1))
-      ranking.reverse()
-      aux = af_model.aux
-      aux = aux["all"]
+def rank_and_write_pdb(af_model, name, write_all=False, renum_pdb=True):
+    '''
+    rank the models of the last af_model.predict() by mean pLDDT and write them to
+    <name>_model_<n>_rank_<m>.pdb (only the top-ranked model unless write_all=True)
 
-    elif predict==False:
-      ranking = rank_array(af_model.aux['all']['loss'])
-      aux = af_model._tmp["best"]["aux"]
-      aux = aux["all"]
+    returns the list of written pdb files (best first) and the index of the best model
+    '''
+    aux = af_model.aux["all"]
+    ranking = list(np.argsort(np.mean(aux["plddt"], -1))[::-1])
+    if not write_all:
+        ranking = ranking[:1]
 
-    if write_all != True:
-      ranking = [ranking[0]]
-
-    p = {k:aux[k] for k in ["aatype","residue_index","atom_positions","atom_mask"]}
-    p["b_factors"] = 100 * p["atom_mask"] * aux["plddt"][...,None]
-
-    m=1
-    
     pdbs_out = []
-    
-    for n in ranking:
-      p_str = ""
-      p_str += to_pdb_str(jax.tree_util.tree_map(lambda x:x[n],p))
-      p_str += "END\n"
-
-      if predict==True:
-        out_file = name + '_model_{n}_rank_{m}.pdb'.format(n=n, m=m)
+    for m, n in enumerate(ranking, start=1):
+        out_file = f'{name}_model_{n}_rank_{m}.pdb'
         print(f'...writing prediction {out_file}')
-        
-        with open(out_file, 'w') as f:
-            f.write(p_str)
+        write_atomic(out_file, _to_pdb_str(_model_features(aux, n), af_model._lengths, renum_pdb))
         pdbs_out.append(out_file)
-        m+=1
-      
-      elif predict==False:
-        for n in ranking:
-          p_str = ""
-          p_str += to_pdb_str(jax.tree_util.tree_map(lambda x:x[n],p))
-          p_str += "END\n"
-      
-          with open(name + '_backprop_model.pdb', 'w') as f:
-              f.write(p_str)
-          m+=1
-    
-    if predict==True:
-      return pdbs_out, ranking[0]  
+
+    return pdbs_out, ranking[0]
 
 def full_dgram_loss(inputs, outputs, copies=1, aatype=None, return_mtx=False):
     batch = inputs["batch_2"]
@@ -184,49 +157,6 @@ def get_best_seq(aux):
     x = aux["seq"]["hard"].argmax(-1)
     return ["".join([order_aa[a] for a in s]) for s in x]
 
-def pdb_to_string(pdb_file, chains=None, models=[1]):
-  '''read pdb file and return as string'''
-
-  if chains is not None:
-    if "," in chains: chains = chains.split(",")
-    if not isinstance(chains,list): chains = [chains]
-  if models is not None:
-    if not isinstance(models,list): models = [models]
-
-  modres = {**MODRES}
-  lines = []
-  seen = []
-  model = 1
-  for line in open(pdb_file,"rb"):
-    line = line.decode("utf-8","ignore").rstrip()
-    if line[:5] == "MODEL":
-      model = int(line[5:])
-    if models is None or model in models:
-      if line[:6] == "MODRES":
-        k = line[12:15]
-        v = line[24:27]
-        if k not in modres and v in residue_constants.restype_3to1:
-          modres[k] = v
-      if line[:6] == "HETATM":
-        k = line[17:20]
-        if k in modres:
-          line = "ATOM  "+line[6:17]+modres[k]+line[20:]
-      if line[:4] == "ATOM":
-        chain = line[21:22]
-        if chains is None or chain in chains:
-          atom = line[12:12+4].strip()
-          resi = line[17:17+3]
-          resn = line[22:22+5].strip()
-          if resn[-1].isalpha(): # alternative atom
-            resn = resn[:-1]
-            line = line[:26]+" "+line[27:]
-          key = f"{model}_{chain}_{resn}_{resi}_{atom}"
-          if key not in seen: # skip alternative placements
-            lines.append(line)
-            seen.append(key)
-      if line[:5] == "MODEL" or line[:3] == "TER" or line[:6] == "ENDMDL":
-        lines.append(line)
-  return "\n".join(lines)
 
 def relax_me(pdb_in, pdb_out):
   pdb_str = pdb_to_string(pdb_in)
@@ -241,3 +171,27 @@ def relax_me(pdb_in, pdb_out):
   relaxed_pdb_lines, _, _ = amber_relaxer.process(prot=protein_obj)
   with open(pdb_out, 'w') as f:
       f.write(relaxed_pdb_lines)
+
+# =============================================================
+# Helpers for solubilization.py
+# =============================================================
+
+
+def get_chain_residue_numbers(pdb_file, chain_id):
+    '''
+    residue numbers (input PDB numbering) of the residues ColabDesign models for
+    chain_id, in order - i.e. the residues kept by prep_pdb(..., ignore_missing=True)
+    '''
+    return [int(r) for r in prep_pdb(pdb_file, chain=chain_id, ignore_missing=True)["residue_index"]]
+
+def mask_template_positions(af_model, positions, chain_id):
+    '''remove template information at positions (input PDB numbering) - partial templates'''
+    idx = pdb_pos_to_af_idx(af_model, positions, chain_id)
+    for j in idx:
+        af_model._inputs['batch']['all_atom_mask'][j, :] = 0
+
+def write_best_backprop_pdb(af_model, name):
+    '''write the lowest-loss model of the best design to <name>_backprop_model.pdb'''
+    aux = af_model._tmp["best"]["aux"]["all"]
+    n = int(np.argmin(aux["loss"]))
+    write_atomic(name + '_backprop_model.pdb', _to_pdb_str(_model_features(aux, n), af_model._lengths))

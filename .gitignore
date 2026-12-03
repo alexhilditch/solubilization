@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.claude/
+
+# pipeline outputs
+output*/
+*.log
